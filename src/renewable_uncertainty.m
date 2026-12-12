@@ -1,7 +1,7 @@
-function res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon)
+function res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon, cfg)
 % RENEWABLE_UNCERTAINTY  Assess dispatch cost under forecast uncertainty.
 %
-%   res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon)
+%   res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon, cfg)
 %
 %   This is scenario evaluation of fixed schedules, not a stochastic program:
 %   each schedule is solved once against its own forecast, then re-evaluated
@@ -38,12 +38,13 @@ function res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon)
     % Seed the global RNG for the draws.  The stream is fully determined by
     % the seed, so the function is reproducible regardless of the caller's
     % prior RNG state.
-    rng(42);
+    rng_state = rng;
+    restore_rng = onCleanup(@() rng(rng_state));
+    rng(42, 'twister');
     n_scen = 200;
     df = 3;                            % Student-t degrees of freedom (heavy tail)
     T = D.T;
-    dt = D.dt;
-    KWH_PER_MWH = 1000;
+    if nargin < 7, cfg = struct(); end
 
     % Nominal outputs, MW
     P_pv_nom = zeros(T, 1);
@@ -58,7 +59,7 @@ function res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon)
     p_energy = sum(P_load, 2);
 
     % --- Deterministic dispatch ------------------------------------------
-    det = vpp_dispatch(D, P_load, f_pv, f_wp, price, struct('mode', 'optimal'));
+    det = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg);
     res.DET = det.cost;
 
     % --- Scenario generation ---------------------------------------------
@@ -79,10 +80,8 @@ function res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon)
     % Net import at each step and scenario; the schedule's own ch/dis terms
     % are carried through, otherwise this would describe the no-storage
     % baseline rather than the optimised schedule.
-    cycle_cny = D.ess.cycle_cost * KWH_PER_MWH * dt * ...
-        (sum(det.P_ess_ch) + sum(det.P_ess_dis));
-    cost_det = schedule_cost(det, p_energy, P_ren_sc, price, ...
-                             D.market.sell_discount, cycle_cny);
+    cost_det = schedule_cost(D, det, p_energy, P_ren_sc, price);
+    res.nominal_evaluation_cny = schedule_cost(D, det, p_energy, P_ren_nom, price);
     res.SC.mean = mean(cost_det);
     res.SC.p95  = quantile(cost_det, 0.95);
     res.SC.max  = max(cost_det);
@@ -96,12 +95,9 @@ function res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon)
     % directly comparable.
     f_pv_rob = max(0, f_pv(:)) .* (1 - epsilon * sc_pv_sd);
     f_wp_rob = max(0, f_wp(:)) .* (1 - epsilon * sc_wp_sd);
-    rob = vpp_dispatch(D, P_load, f_pv_rob, f_wp_rob, price, struct('mode', 'optimal'));
+    rob = vpp_dispatch(D, P_load, f_pv_rob, f_wp_rob, price, cfg);
     res.ROB_nominal = rob.cost;
-    cycle_rob = D.ess.cycle_cost * KWH_PER_MWH * dt * ...
-        (sum(rob.P_ess_ch) + sum(rob.P_ess_dis));
-    cost_rob = schedule_cost(rob, p_energy, P_ren_sc, price, ...
-                             D.market.sell_discount, cycle_rob);
+    cost_rob = schedule_cost(D, rob, p_energy, P_ren_sc, price);
     res.ROB.mean = mean(cost_rob);
     res.ROB.p95  = quantile(cost_rob, 0.95);
     res.ROB.cvar = mean(cost_rob(cost_rob >= quantile(cost_rob, 0.95)));
@@ -113,23 +109,4 @@ function res = renewable_uncertainty(D, P_load, f_pv, f_wp, price, epsilon)
     % negative -- the noise model averages to zero but the schedule was
     % optimised on the mean.
     res.regret = res.SC.p95 - res.DET;
-
-    % Leave the global RNG in its documented, reproducible state.
-    rng(42);
-
-end
-
-% Evaluate a fixed dispatch schedule against a set of realisations.
-% sch       : dispatch result.  P_ren_sc : T x n_scen realisations, MW.
-% price     : T x 1, CNY/kWh.  sell_disc : export discount.
-% cycle_cny : total storage cycling cost of the schedule, CNY.
-% Returns 1 x n_scen costs in CNY.
-function cost = schedule_cost(sch, p_energy, P_ren_sc, price, sell_disc, cycle_cny)
-    KWH_PER_MWH = 1000;
-    S = size(P_ren_sc, 2);
-    net = repmat(p_energy(:), 1, S) - P_ren_sc;                     % T x S
-    cost_buy  = max(net, 0) .* repmat(price(:), 1, S);
-    cost_sell = max(-net, 0) .* repmat(price(:) * sell_disc, 1, S);
-    cost = sum(cost_buy, 1) - sum(cost_sell, 1);                    % MWh
-    cost = cost * KWH_PER_MWH + cycle_cny;                          % CNY
 end

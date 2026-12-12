@@ -21,7 +21,8 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
 %     cfg     : optional struct with fields
 %                 mode        : 'optimal' | 'baseline'
 %                 dr_share    : fraction of load that is demand-responsive
-%                 price_elast : shiftable-load price elasticity (per CNY/kWh)
+%                 price_elast : shiftable-load response to tariff spread (per CNY/kWh)
+%                 peak_charge : daily demand charge (CNY/kW)
 %                 carbon_on   : logical, include the carbon term in the cost
 %
 %   Outputs (all aggregates are D.T x 1; see the docstring at the end)
@@ -50,6 +51,12 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
         cfg.carbon_on = false;
     end
 
+    if ~isfield(cfg, 'dr_share'), cfg.dr_share = 0; end
+    if ~isfield(cfg, 'price_elast'), cfg.price_elast = 0; end
+    if ~isfield(cfg, 'peak_charge'), cfg.peak_charge = 0; end
+    validateattributes(cfg.dr_share, {'numeric'}, {'scalar','>=',0,'<=',1});
+    validateattributes(cfg.price_elast, {'numeric'}, {'scalar','finite','nonnegative'});
+    validateattributes(cfg.peak_charge, {'numeric'}, {'scalar','finite','nonnegative'});
     T = D.T;
     dt = D.dt;
     n_buses = D.n_buses;
@@ -72,13 +79,17 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
     E_max = D.ess.soc_max * E_tot;
     E_0 = D.ess.soc_init * E_tot;
 
-    % --- Variable vector: ch | dis | buy | sell | E ---------------------
-    nvar = 5 * T;
+    % --- Variable vector: ch | dis | buy | sell | E | shift in | shift out | peak
+    nvar = 7 * T + 1;
     idx_ch   = @(t) t;
     idx_dis  = @(t) T + t;
     idx_buy  = @(t) 2*T + t;
     idx_sell = @(t) 3*T + t;
     idx_E    = @(t) 4*T + t;
+
+    idx_in   = @(t) 5*T + t;
+    idx_out  = @(t) 6*T + t;
+    idx_peak = nvar;
 
     % --- Objective, CNY -------------------------------------------------
     % Energy accumulated below is in MWh; prices are CNY/kWh, so each hourly
@@ -90,6 +101,7 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
     f(idx_sell(1:T)) = -price * D.market.sell_discount * KWH_PER_MWH * dt;
     f(idx_ch(1:T))   = D.ess.cycle_cost * KWH_PER_MWH * dt;
     f(idx_dis(1:T))  = D.ess.cycle_cost * KWH_PER_MWH * dt;
+    f(idx_peak) = 1000 * cfg.peak_charge;
     if cfg.carbon_on
         carbon = D.market.carbon_price * D.market.carbon_intensity * 1000; % CNY/MWh
         f(idx_buy(1:T)) = f(idx_buy(1:T)) + carbon * dt;
@@ -104,6 +116,8 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
         Aeq(t, idx_dis(t))  = 1;
         Aeq(t, idx_buy(t))  = 1;
         Aeq(t, idx_sell(t)) = -1;
+        Aeq(t, idx_in(t))   = -1;
+        Aeq(t, idx_out(t))  = 1;
         beq(t) = p_energy(t) - P_ren(t);
     end
 
@@ -121,15 +135,17 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
         Aeq_s(t, idx_dis(t))   = dt / D.ess.eff_dis;
     end
 
-    Aeq = [Aeq; Aeq_s];
-    beq = [beq; beq_s];
+    shift_balance = zeros(1, nvar);
+    shift_balance(idx_in(1:T)) = dt;
+    shift_balance(idx_out(1:T)) = -dt;
+    Aeq = [Aeq; Aeq_s; shift_balance];
+    beq = [beq; beq_s; 0];
 
     % --- Branch-flow constraints from the shared PTDF -------------------
     %   F_k(t) = F_fix(k,t) + A_sens(k, ess_bus) * (dis(t) - ch(t))
     %   |F_k(t)| <= cap(k)   for all branches and hours
     %
-    % Only the storage buses are decision variables; load and DG are fixed
-    % per hour.  The PTDF row for the four storage buses is precomputed once.
+    % Flexible demand is distributed using the feeder's rated load shares.
     net = network_build(D);
     ess_bus_1b = D.ess.buses + 1;
     % Sensitivity of each branch flow to a 1 MW change in aggregate storage
@@ -143,6 +159,8 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
     Aineq = zeros(2 * nb * T, nvar);
     bineq = zeros(2 * nb * T, 1);
     Ffix = zeros(nb, T);
+    load_share = D.load_kw(:) / sum(D.load_kw);
+    A_load = net.A_sens * load_share;
     for t = 1:T
         P_fixed = -P_load(t, :).';
         for j = 1:numel(D.dg.pv_buses)
@@ -166,11 +184,21 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
             row = zeros(1, nvar);
             row(idx_dis(t)) = A_flow(k);
             row(idx_ch(t))  = -A_flow(k);
+            row(idx_in(t))  = -A_load(k);
+            row(idx_out(t)) = A_load(k);
             Aineq(base + k - 1, :)       = row;     %  F_k <= cap_k - Ffix_k
             Aineq(base + nb + k - 1, :)  = -row;    % -F_k <= cap_k + Ffix_k
             bineq(base + k - 1)          = net.cap_mva(k) - Ffix(k, t);
             bineq(base + nb + k - 1)     = net.cap_mva(k) + Ffix(k, t);
         end
+    end
+
+    if cfg.peak_charge > 0
+        peak_rows = zeros(T, nvar);
+        peak_rows(:, idx_buy(1:T)) = eye(T);
+        peak_rows(:, idx_peak) = -1;
+        Aineq = [Aineq; peak_rows];
+        bineq = [bineq; zeros(T, 1)];
     end
 
     % --- Bounds ---------------------------------------------------------
@@ -183,6 +211,15 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
     ub(idx_sell(1:T)) = 100;
     ub(idx_E(1:T))    = E_max;
     lb(idx_E(1:T))    = E_min;
+    response = min(1, cfg.price_elast * (max(price) - min(price)));
+    flexible_load = cfg.dr_share * response * p_energy;
+    used = load_share > 0;
+    available = min(P_load(:, used) ./ load_share(used).', [], 2);
+    ub(idx_in(1:T)) = flexible_load .* (price <= D.price_valley_max);
+    ub(idx_out(1:T)) = min(flexible_load, available) .* (price >= D.price_peak_min);
+    if cfg.peak_charge == 0
+        ub(idx_peak) = 0;
+    end
     % Terminal SOC returns to its initial value (cyclic horizon).
     lb(idx_E(T)) = E_0;
     ub(idx_E(T)) = E_0;
@@ -190,6 +227,7 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
     % --- Solve ----------------------------------------------------------
     opts = optimoptions('linprog', 'Display', 'off', 'Algorithm', 'dual-simplex');
 
+    res.P_shift = zeros(T, 1);
     if strcmp(cfg.mode, 'baseline')
         % Baseline: no storage dispatch, grid follows net load directly.
         net = p_energy - P_ren;
@@ -197,7 +235,10 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
         res.P_sell = max(-net, 0);
         res.cost = sum(res.P_buy .* price) - ...
                    sum(res.P_sell .* price * D.market.sell_discount);
-        res.cost = res.cost * KWH_PER_MWH * dt;
+        res.cost = res.cost * KWH_PER_MWH * dt + 1000 * cfg.peak_charge * max(res.P_buy);
+        if cfg.carbon_on
+            res.cost = res.cost + carbon * dt * sum(res.P_buy);
+        end
         res.P_ess_ch = zeros(T, 1);
         res.P_ess_dis = zeros(T, 1);
         res.soc = repmat(D.ess.soc_init, T, 1);
@@ -219,16 +260,22 @@ function res = vpp_dispatch(D, P_load, f_pv, f_wp, price, cfg)
         res.soc = xopt(idx_E(1:T)) / E_tot;
         res.P_buy = xopt(idx_buy(1:T));
         res.P_sell = xopt(idx_sell(1:T));
+        res.P_shift = xopt(idx_in(1:T)) - xopt(idx_out(1:T));
     end
 
     res.P_pv = P_pv;
     res.P_wp = P_wp;
-    res.p_energy = p_energy;
+    res.P_load = P_load + res.P_shift * load_share.';
+    res.p_energy = sum(res.P_load, 2);
+    res.P_shift_load = res.P_shift * load_share.';
+    res.dr_shifted_mwh = sum(max(res.P_shift, 0)) * dt;
+    res.peak_charge = cfg.peak_charge;
+    res.carbon_on = cfg.carbon_on;
     res.P_ren = P_ren;
     res.ess_use = res.P_ess_ch + res.P_ess_dis;
     res.peak_buy = max(res.P_buy);
     res.import_energy = sum(res.P_buy - res.P_sell) * dt;   % MWh net import
-    res.charge_energy = sum(res.P_ess_ch) * dt;              % MWh discharged energy
+    res.charge_energy = sum(res.P_ess_ch) * dt;              % MWh charged
     res.cycle_cost_cny = D.ess.cycle_cost * KWH_PER_MWH * dt * ...
         (sum(res.P_ess_ch) + sum(res.P_ess_dis));
 

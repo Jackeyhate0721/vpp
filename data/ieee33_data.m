@@ -69,8 +69,8 @@ D.tariff = [0.20; 0.35; 0.35; 0.35; 0.35; 0.35; ...
             0.75; 0.75; 1.20; 1.20; 0.20; 0.20; ...
             0.20; 0.75; 0.75; 0.75; 0.75; 1.20; ...
             1.20; 1.35; 1.35; 1.20; 1.20; 0.75];
-D.price_valley_max = 0.40;   % below this the storage is dispatched to charge
-D.price_peak_min = 0.90;     % above this the storage is dispatched to discharge
+D.price_valley_max = 0.40;   % eligible valley tariff for shifted-in demand
+D.price_peak_min = 0.90;     % eligible peak tariff for shifted-out demand
 
 % --------------------------------------------------------------------------
 % Distributed generation. Buses are 0-based as in D.branches.

@@ -8,7 +8,7 @@ function [theta, line_flows, v_mag] = dc_powerflow(D, P_inj, net)
 %     D     : system data from ieee33_data()
 %     P_inj : n_buses x 1, net injection at every bus, MW.  Bus 1 (the
 %             substation) is the slack bus; its value is ignored.
-%     net   : optional, output of network_sensitivities(D).  Pass it in when
+%     net   : optional, output of network_build(D).  Pass it in when
 %             calling repeatedly over a horizon so the B-matrix is factored
 %             once instead of 24+ times.
 %
@@ -20,8 +20,7 @@ function [theta, line_flows, v_mag] = dc_powerflow(D, P_inj, net)
 %   All buses are 1-based in this function.  D.branches stores 0-based bus
 %   numbers, so an offset of 1 is applied locally.
 %
-%   Branch flows are computed with the same PTDF matrix the dispatcher
-%   constrains on, so the internal LP model and this solver cannot diverge.
+%   Branch flows are computed independently from the solved angles.
 
     b = D.branches;
     r_pu = b(:, 3) / D.z_base;
@@ -40,11 +39,7 @@ function [theta, line_flows, v_mag] = dc_powerflow(D, P_inj, net)
     theta(2:end) = net.B_lu \ (P_inj(2:end) / D.base_mva);
 
     % --- Branch flows ----------------------------------------------------
-    % F_k = (theta_from - theta_to) / x_k.  The angles above are per-unit
-    % (P_inj / base_mva), so this ratio is already in MW -- no S_base factor.
-    % Computed with the shared PTDF matrix so the dispatcher's internal model
-    % and this solver cannot diverge.
-    line_flows = net.A_sens * P_inj;
+    line_flows = (theta(from) - theta(to)) ./ x_pu * D.base_mva;
 
     % --- Approximate voltage magnitudes ----------------------------------
     % Radial network: accumulate the branch voltage drop from the slack bus

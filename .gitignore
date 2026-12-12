@@ -1,0 +1,20 @@
+# MATLAB auto-generated files
+*.asv
+*.autosave
+slprj/
+*.slxc
+*.mex*
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log

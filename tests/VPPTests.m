@@ -201,6 +201,35 @@ classdef VPPTests < matlab.unittest.TestCase
             testCase.verifyGreaterThanOrEqual(unc.ROB.p95, unc.ROB.mean);
         end
 
+        function nominalScenarioMatchesDispatch(testCase)
+            D = ieee33_data();
+            D.dt = 0.5;
+            [load, pv, wind, price] = load_profiles(D);
+            cfg = struct('dr_share', 0.20, 'price_elast', 0.8, 'peak_charge', 2, 'carbon_on', true);
+            opt = vpp_dispatch(D, load, pv, wind, price, cfg);
+            rng_before = rng;
+            unc = renewable_uncertainty(D, load, pv, wind, price, 0.5, cfg);
+            testCase.verifyEqual(unc.nominal_evaluation_cny, opt.cost, 'AbsTol', 1e-6);
+            testCase.verifyEqual(rng, rng_before);
+            testCase.verifyEqual(sum(opt.P_shift) * D.dt, 0, 'AbsTol', 1e-9);
+            testCase.verifyGreaterThan(opt.dr_shifted_mwh, 0);
+            testCase.verifyLessThanOrEqual(max(opt.P_shift(price >= D.price_peak_min)), 1e-9);
+            testCase.verifyEqual(opt.p_energy + opt.P_ess_ch, ...
+                opt.P_ren + opt.P_ess_dis + opt.P_buy - opt.P_sell, 'AbsTol', 1e-8);
+        end
+
+        function simulinkPlantBalancesPower(testCase)
+            D = ieee33_data();
+            [load, pv, wind, price] = load_profiles(D);
+            opt = vpp_dispatch(D, load, pv, wind, price);
+            [plant, signals] = simulate_microgrid(D, opt, opt.p_energy, opt.P_pv, opt.P_wp, price);
+            testCase.verifyEqual(plant.terminal_soc, D.ess.soc_init, 'AbsTol', 1e-8);
+            testCase.verifyLessThan(plant.max_power_balance_error_mw, 1e-8);
+            testCase.verifyEqual(plant.energy_not_served_mwh, 0, 'AbsTol', 1e-8);
+            testCase.verifyEqual(signals(:,3), opt.P_ess_ch, 'AbsTol', 1e-8);
+            testCase.verifyEqual(signals(:,4), opt.P_ess_dis, 'AbsTol', 1e-8);
+        end
+
         function testUncertaintyReproducible(testCase)
             D = ieee33_data();
             [P_load, f_pv, f_wp, price] = load_profiles(D);

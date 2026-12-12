@@ -4,8 +4,7 @@ function net = network_build(D)
 %   net = network_build(D)
 %
 %   Single source of truth for the branch-flow linearisation.  The dispatcher
-%   and dc_powerflow both consume the same net.A_sens, so the two can never
-%   disagree on sign, scale or convention.
+%   uses the PTDF, and dc_powerflow uses the factorisation to solve angles.
 %
 %   Convention (matches dc_powerflow.m exactly):
 %       theta(2:end) = B_lu \ (P_inj(2:end) / base_mva)
@@ -35,7 +34,7 @@ function net = network_build(D)
     nb = D.n_branches;
 
     % Bus susceptance matrix of the lossless (X-only) network.
-    B = zeros(n);
+    B = sparse(n, n);
     for k = 1:nb
         br = 1 / x_pu(k);
         B(from(k), from(k)) = B(from(k), from(k)) + br;
@@ -47,7 +46,7 @@ function net = network_build(D)
     % Slack at Bus 1 (substation): eliminate row/column 1.  Store the LU
     % factorisation so callers reuse it instead of re-factorising 24+ times.
     B_red = B(2:end, 2:end);
-    net.B_lu = lu(B_red);
+    net.B_lu = decomposition(B_red, 'lu');
 
     % ------------------------------------------------------------------
     % Sensitivity rows.  Bus 1 is the slack, so an injection there changes no
@@ -67,10 +66,10 @@ function net = network_build(D)
     % Sign convention: from - to, so a 1 MW injection downstream draws 1 MW
     % extra import through the substation branch (A_sens(1, 2:end) == -1).
     net.A_sens = zeros(nb, n);
-    % B_inv_rows = inv(B_red).  Its rows are indexed 1..n-1 and correspond to
+    % The rows of the identity solve are indexed 1..n-1 and correspond to
     % buses 2..n, so bus j (j >= 2) is row j-1.  `from`/`to` are already
     % 1-based, so a bus index is used directly as the row index.
-    B_inv_rows = inv(B_red);
+    B_inv_rows = net.B_lu \ eye(n - 1);
     for k = 1:nb
         fi = from(k);
         ti = to(k);
